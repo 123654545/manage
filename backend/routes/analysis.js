@@ -285,24 +285,25 @@ async function analyzeContract(text, contractTitle = '', context = {}) {
  * 分析请求限流检查
  */
 async function checkAnalysisLimits(userId, contractId) {
-  // 检查用户是否有正在进行的分析
-  const { data: ongoingAnalysis } = await supabase
+  // 检查该合同是否有正在进行的分析
+  const { data: ongoingAnalysis } = await supabaseAdmin
     .from('contract_analyses')
-    .select('id')
+    .select('id, status')
     .eq('contract_id', contractId)
-    .eq('analysis_status', 'processing')
-    .single()
+    .eq('status', 'processing')
+    .limit(1)
+    .maybeSingle()
 
   if (ongoingAnalysis) {
     throw new AppError('该合同正在分析中，请等待当前分析完成', 409, 'ANALYSIS_IN_PROGRESS')
   }
 
   // 检查用户同时分析数量限制（最多3个）
-  const { data: userAnalyses } = await supabase
+  const { data: userAnalyses } = await supabaseAdmin
     .from('contract_analyses')
     .select('id')
     .eq('user_id', userId)
-    .eq('analysis_status', 'processing')
+    .eq('status', 'processing')
     .limit(3)
 
   if (userAnalyses && userAnalyses.length >= 3) {
@@ -332,18 +333,39 @@ router.get('/contract/:contractId', authenticateToken, async (req, res) => {
       })
     }
 
-    // 获取分析结果
-    const { data: analysis, error } = await supabase
+    // 获取分析结果 - 取最新的分析记录
+    let analysis = null
+    const { data: analysisData, error } = await supabase
       .from('contract_analyses')
       .select('*')
       .eq('contract_id', contractId)
+      .order('created_at', { ascending: false })
+      .limit(1)
       .single()
 
-    if (error) {
-      return res.status(404).json({
+    if (error && error.code !== 'PGRST116') {
+      console.error('查询分析记录错误:', error)
+      return res.status(500).json({
         success: false,
-        message: '分析结果不存在'
+        message: '查询分析结果失败'
       })
+    }
+
+    // 如果没有分析记录，创建一个默认的分析对象
+    if (error || !analysisData) {
+      analysis = {
+        id: null,
+        contract_id: contractId,
+        status: 'pending',
+        key_terms: [],
+        risk_points: [],
+        key_dates: [],
+        error_message: null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      }
+    } else {
+      analysis = analysisData
     }
 
     res.json({
@@ -379,20 +401,22 @@ router.post('/contract/:contractId/analyze', authenticateToken, asyncHandler(asy
   }
 
   if (!contract.extracted_text || contract.extracted_text.trim().length === 0) {
-    throw new AppError('合同文本为空，无法进行分析', 400, 'EMPTY_CONTRACT_TEXT')
+    throw new AppError('合同文本为空，无法进行分析。请先尝试重新提取文本。', 400, 'EMPTY_CONTRACT_TEXT')
   }
 
   // 检查分析限制
   await checkAnalysisLimits(req.user.id, contractId)
 
-  // 更新分析状态为处理中
-  const { error: updateError } = await supabaseAdmin
-    .from('contract_analyses')
-    .update({
-      analysis_status: 'processing',
-      error_message: null
-    })
-    .eq('contract_id', contractId)
+    // 更新分析状态为处理中
+    const { error: updateError } = await supabaseAdmin
+      .from('contract_analyses')
+      .update({
+        status: 'processing',
+        error_message: null,
+        analysis_type: 'contract_analysis',
+        content: {}
+      })
+      .eq('contract_id', contractId)
 
   if (updateError) {
       console.error('状态更新失败详情:', updateError)
@@ -417,13 +441,18 @@ router.post('/contract/:contractId/analyze', authenticateToken, asyncHandler(asy
 
         try {
           if (result.success && result.data) {
-            const updateData = {
-              key_terms: result.data.key_terms || [],
-              risk_points: result.data.risk_points || [],
-              key_dates: result.data.key_dates || [],
-              analysis_status: 'completed',
-              error_message: null
-            }
+          const updateData = {
+            key_terms: result.data.key_terms || [],
+            risk_points: result.data.risk_points || [],
+            key_dates: result.data.key_dates || [],
+            status: 'completed',
+            error_message: null,
+            analysis_type: 'contract_analysis',
+            content: {},
+            risk_level: 'medium',
+            analysis_method: result.metadata?.analysis_method || 'unknown',
+            confidence_score: result.metadata?.confidence || 0.5
+          }
 
           const { error: saveError } = await supabaseAdmin
             .from('contract_analyses')
@@ -447,7 +476,7 @@ router.post('/contract/:contractId/analyze', authenticateToken, asyncHandler(asy
         await supabaseAdmin
           .from('contract_analyses')
           .update({
-            analysis_status: 'failed',
+            status: 'failed',
             error_message: `保存结果失败: ${saveError.message}`,
             completed_at: new Date().toISOString(),
             analysis_time_ms: analysisTime
@@ -463,7 +492,7 @@ router.post('/contract/:contractId/analyze', authenticateToken, asyncHandler(asy
       // 更新状态为分析失败
       const errorMessage = analysisError.message || '分析过程出现未知错误'
       const errorData = {
-        analysis_status: 'failed',
+        status: 'failed',
         error_message: errorMessage,
       }
 
@@ -493,6 +522,105 @@ router.post('/contract/:contractId/analyze', authenticateToken, asyncHandler(asy
 }))
 
 /**
+ * 重新提取合同文本
+ */
+router.post('/contract/:contractId/extract-text', authenticateToken, async (req, res) => {
+  try {
+    const { contractId } = req.params
+
+    // 验证合同是否属于当前用户
+    const { data: contract, error: contractError } = await supabase
+      .from('contracts')
+      .select('id, user_id, file_url, file_name, file_type, extracted_text')
+      .eq('id', contractId)
+      .eq('user_id', req.user.id)
+      .single()
+
+    if (contractError || !contract) {
+      return res.status(404).json({
+        success: false,
+        message: '合同不存在'
+      })
+    }
+
+    // 检查文件是否存在
+    const fs = await import('fs')
+    if (!fs.existsSync(contract.file_url)) {
+      return res.status(404).json({
+        success: false,
+        message: '合同文件不存在，无法重新提取文本'
+      })
+    }
+
+    // 重新提取文本
+    let extractedText = ''
+    let extractionError = null
+    try {
+      const extraction = await extractText(contract.file_url, contract.file_type)
+      extractedText = extraction.text
+    } catch (error) {
+      console.error('重新提取文本失败:', error.message)
+      extractionError = error.message
+    }
+
+    // 更新数据库中的提取文本
+    const { error: updateError } = await supabaseAdmin
+      .from('contracts')
+      .update({
+        extracted_text: extractedText || '',
+        analysis_status: extractedText ? 'pending' : 'failed',
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', contractId)
+
+    if (updateError) {
+      return res.status(500).json({
+        success: false,
+        message: '更新合同文本失败'
+      })
+    }
+
+    // 如果提取成功，重置分析状态
+    if (extractedText) {
+      await supabaseAdmin
+        .from('contract_analyses')
+        .update({
+          status: 'pending',
+          error_message: null
+        })
+        .eq('contract_id', contractId)
+    }
+
+    if (extractionError) {
+      return res.status(400).json({
+        success: false,
+        message: `文本提取失败: ${extractionError}`,
+        data: {
+          contractId,
+          extracted: false
+        }
+      })
+    }
+
+    res.json({
+      success: true,
+      message: '文本提取成功',
+      data: {
+        contractId,
+        extracted: true,
+        textLength: extractedText.length
+      }
+    })
+  } catch (error) {
+    console.error('重新提取文本错误:', error)
+    res.status(500).json({
+      success: false,
+      message: '服务器错误'
+    })
+  }
+})
+
+/**
  * 重新分析合同
  */
 router.post('/contract/:contractId/retry', authenticateToken, async (req, res) => {
@@ -514,11 +642,19 @@ router.post('/contract/:contractId/retry', authenticateToken, async (req, res) =
       })
     }
 
+    // 检查合同文本是否为空
+    if (!contract.extracted_text || contract.extracted_text.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: '合同文本为空，请先重新提取文本再进行分析'
+      })
+    }
+
     // 重置分析状态
     const { error: resetError } = await supabaseAdmin
       .from('contract_analyses')
       .update({
-        analysis_status: 'pending',
+        status: 'pending',
         error_message: null,
         key_terms: [],
         risk_points: [],
@@ -568,10 +704,10 @@ router.get('/stats', authenticateToken, async (req, res) => {
 
     const stats = {
       total: data.length,
-      pending: data.filter(item => item.analysis_status === 'pending').length,
-      processing: data.filter(item => item.analysis_status === 'processing').length,
-      completed: data.filter(item => item.analysis_status === 'completed').length,
-      failed: data.filter(item => item.analysis_status === 'failed').length,
+      pending: data.filter(item => item.status === 'pending').length,
+      processing: data.filter(item => item.status === 'processing').length,
+      completed: data.filter(item => item.status === 'completed').length,
+      failed: data.filter(item => item.status === 'failed').length,
       // 暂时移除按模型统计，因为ai_model列不存在
       by_model: {
         total: data.length
@@ -694,7 +830,7 @@ router.get('/failure-stats', authenticateToken, asyncHandler(async (req, res) =>
     `)
     .eq('contracts.user_id', req.user.id)
     .gte('completed_at', startDate.toISOString())
-    .eq('analysis_status', 'failed')
+    .eq('status', 'failed')
 
   if (error) {
     throw new AppError('获取失败统计失败', 500, 'STATS_ERROR')

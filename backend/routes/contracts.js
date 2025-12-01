@@ -63,7 +63,7 @@ router.get('/:id', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params
 
-    const { data: contract, error } = await supabaseSystem
+    const { data: contract, error } = await supabaseAdmin
       .from('contracts')
       .select(`
         *,
@@ -127,26 +127,32 @@ router.post('/upload', authenticateToken, (req, res, next) => {
 
     // 提取文本
     let extractedText = ''
+    let extractionError = null
     try {
       const extraction = await extractText(req.file.path, fileInfo.fileType)
       extractedText = extraction.text
     } catch (error) {
       console.warn('文本提取失败:', error.message)
+      extractionError = error.message
       // 即使文本提取失败，也继续保存文件
     }
 
-    // 保存合同信息到数据库
+    // 保存合同信息到数据库 - 使用管理员权限绕过RLS
+    const insertData = {
+      user_id: req.user.id,
+      file_name: Buffer.from(fileInfo.originalName, 'latin1').toString('utf8'),
+      file_url: req.file.path,
+      title: Buffer.from(fileInfo.originalName.replace(/\.[^/.]+$/, ""), 'latin1').toString('utf8'),
+      parties: '待解析', // 添加必需的parties字段，默认值为'待解析'
+      file_type: fileInfo.fileType,
+      file_size: fileInfo.fileSize,
+      extracted_text: extractedText || '', // 添加extracted_text字段，避免字段不存在错误
+      analysis_status: extractedText ? 'pending' : 'failed' // 添加analysis_status字段
+    };
+    
     const { data: contract, error } = await supabaseAdmin
       .from('contracts')
-      .insert({
-        user_id: req.user.id,
-        file_name: Buffer.from(fileInfo.originalName, 'latin1').toString('utf8'),
-        file_url: req.file.path,
-        title: Buffer.from(fileInfo.originalName.replace(/\.[^/.]+$/, ""), 'latin1').toString('utf8'),
-        file_type: fileInfo.fileType,
-        file_size: fileInfo.fileSize,
-        extracted_text: extractedText
-      })
+      .insert(insertData)
       .select()
       .single()
 
@@ -160,11 +166,11 @@ router.post('/upload', authenticateToken, (req, res, next) => {
     }
 
     // 创建分析记录
-    const { error: analysisError } = await supabaseSystem
+    const { error: analysisError } = await supabaseAdmin
       .from('contract_analyses')
       .insert({
         contract_id: contract.id,
-        analysis_status: extractedText ? 'pending' : 'failed',
+        status: extractedText ? 'pending' : 'failed',
         error_message: extractedText ? null : '无法提取文件文本内容'
       })
 
@@ -194,7 +200,7 @@ router.put('/:id', authenticateToken, async (req, res) => {
     const { id } = req.params
     const { title } = req.body
 
-    const { data: contract, error } = await supabaseSystem
+    const { data: contract, error } = await supabaseAdmin
       .from('contracts')
       .update({
         title,
@@ -292,7 +298,7 @@ router.get('/:id/download', authenticateToken, async (req, res) => {
   try {
     const { id } = req.params
 
-    const { data: contract, error } = await supabaseSystem
+    const { data: contract, error } = await supabaseAdmin
       .from('contracts')
       .select('file_name, file_url')
       .eq('id', id)

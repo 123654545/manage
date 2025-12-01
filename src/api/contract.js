@@ -16,6 +16,7 @@ export const contractApi = {
     const formData = new FormData()
     formData.append('file', file)
     
+    // 使用正式的合同上传接口（需要认证）
     return request.post('/contracts/upload', formData, {
       headers: {
         'Content-Type': 'multipart/form-data'

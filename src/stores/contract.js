@@ -16,7 +16,11 @@ export const useContractStore = defineStore('contract', () => {
   
   const recentContracts = computed(() => 
     contracts.value
-      .sort((a, b) => new Date(b.uploaded_at).getTime() - new Date(a.uploaded_at).getTime())
+      .sort((a, b) => {
+        const aTime = new Date(a.created_at || a.uploaded_at || a.timestamp).getTime()
+        const bTime = new Date(b.created_at || b.uploaded_at || b.timestamp).getTime()
+        return bTime - aTime
+      })
       .slice(0, 6)
   )
 
@@ -48,12 +52,14 @@ export const useContractStore = defineStore('contract', () => {
       // 添加到列表
       contracts.value.unshift(response)
       
-      // 上传成功后自动触发合同分析
-      if (response.id) {
-        // 不等待分析完成，避免阻塞用户体验
+      // 根据是否成功保存到数据库决定是否触发分析
+      if (response.id && !response.is_temp && !response.id.startsWith('temp-')) {
+        // 真实保存到数据库，触发分析
         analyzeContract(response.id).catch(err => {
           console.warn('自动分析触发失败:', err)
         })
+      } else if (response.is_temp || response.db_error) {
+        console.log('临时保存的合同，跳过分析。数据库错误:', response.db_error)
       }
       
       return response
@@ -68,13 +74,23 @@ export const useContractStore = defineStore('contract', () => {
     try {
       loading.value = true
 
-      
+      // 如果是临时合同ID，从本地列表中获取
+      if (id && id.startsWith('temp-')) {
+        const tempContract = contracts.value.find(c => c.id === id)
+        if (tempContract) {
+          currentContract.value = tempContract
+          currentAnalysis.value = { 
+            analysis_status: 'pending',
+            message: '临时上传的合同，分析功能暂不可用'
+          }
+          return { contract: tempContract, analysis: currentAnalysis.value }
+        }
+      }
+
       const [contract, analysis] = await Promise.all([
         contractApi.getContract(id),
         contractApi.getContractAnalysis(id)
       ])
-      
-
       
       currentContract.value = contract
       currentAnalysis.value = analysis
@@ -137,6 +153,12 @@ export const useContractStore = defineStore('contract', () => {
   const analyzeContract = async (id) => {
     try {
       analyzing.value = true
+      
+      // 如果是临时合同，返回提示信息
+      if (id && id.startsWith('temp-')) {
+        throw new Error('临时上传的合同暂不支持分析功能')
+      }
+      
       const analysis = await contractApi.analyzeContract(id)
       
       if (currentContract.value?.id === id) {

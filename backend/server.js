@@ -9,6 +9,7 @@ import { fileURLToPath } from 'url'
 import authRoutes from './routes/auth.js'
 import contractRoutes from './routes/contracts.js'
 import analysisRoutes from './routes/analysis.js'
+import analysisRoutesV2 from './routes/analysis-v2.js'
 import templateRoutes from './routes/templates.js'
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js'
 
@@ -61,6 +62,7 @@ app.get('/health', (req, res) => {
 app.use('/auth', authRoutes)
 app.use('/contracts', contractRoutes)
 app.use('/analysis', analysisRoutes)
+app.use('/analysis-v2', analysisRoutesV2)
 app.use('/templates', templateRoutes)
 
 // 404 处理
